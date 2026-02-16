@@ -10,6 +10,16 @@ Paste an inbound lead message and get:
 - risk flags and next actions
 - ready-to-send response email draft
 
+## Screenshots
+
+### Home
+
+![ProposalCraft AI home](./screenshots/01-home.png)
+
+### Generated proposal
+
+![ProposalCraft AI generated proposal](./screenshots/02-generated-proposal.png)
+
 ## Stack
 
 - Next.js 16 (App Router)
