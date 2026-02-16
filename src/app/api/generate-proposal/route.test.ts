@@ -4,6 +4,7 @@ import { POST, __testUtils } from "./route";
 
 const originalOpenAiKey = process.env.OPENAI_API_KEY;
 const originalOpenAiModel = process.env.OPENAI_MODEL;
+const originalTrustProxyHeaders = process.env.TRUST_PROXY_HEADERS;
 
 const validPayload = {
   businessName: "Lumen Studio",
@@ -36,6 +37,7 @@ beforeEach(() => {
   __testUtils.clearRateLimitStore();
   delete process.env.OPENAI_API_KEY;
   delete process.env.OPENAI_MODEL;
+  process.env.TRUST_PROXY_HEADERS = "true";
 });
 
 afterAll(() => {
@@ -49,6 +51,12 @@ afterAll(() => {
     process.env.OPENAI_MODEL = originalOpenAiModel;
   } else {
     delete process.env.OPENAI_MODEL;
+  }
+
+  if (originalTrustProxyHeaders) {
+    process.env.TRUST_PROXY_HEADERS = originalTrustProxyHeaders;
+  } else {
+    delete process.env.TRUST_PROXY_HEADERS;
   }
 });
 
@@ -78,10 +86,11 @@ describe("POST /api/generate-proposal", () => {
     expect(Array.isArray(data.issues)).toBe(true);
   });
 
-  it("returns 413 for oversized request content-length", async () => {
+  it("returns 413 for oversized payload even before schema validation", async () => {
     const response = await POST(
-      buildRequest(validPayload, {
-        "content-length": "999999",
+      buildRequest({
+        ...validPayload,
+        leadMessage: "A".repeat(25_000),
       }),
     );
 

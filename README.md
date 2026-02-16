@@ -14,11 +14,11 @@ Paste an inbound lead message and get:
 
 ### Home
 
-![ProposalCraft AI home](./screenshots/03-home-v2.png)
+![ProposalCraft AI home](./screenshots/05-home-v2-prod.png)
 
 ### Generated proposal
 
-![ProposalCraft AI generated proposal](./screenshots/04-generated-proposal-v2.png)
+![ProposalCraft AI generated proposal](./screenshots/06-generated-proposal-v2-prod.png)
 
 ## Stack
 
@@ -49,6 +49,10 @@ OPENAI_ALLOWED_MODELS=gpt-4o-mini,gpt-4o,gpt-4.1-mini
 # Optional for distributed/scalable rate limit storage
 UPSTASH_REDIS_REST_URL=
 UPSTASH_REDIS_REST_TOKEN=
+
+# Optional: trust proxy headers for real client IPs behind Vercel/proxy
+# true | false (auto-detects Vercel when unset)
+TRUST_PROXY_HEADERS=
 ```
 
 If `OPENAI_API_KEY` is missing, the app still works using a deterministic fallback generator (useful for demo/testing).

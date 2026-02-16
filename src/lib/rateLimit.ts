@@ -111,7 +111,10 @@ async function redisRateLimit(key: string, options: RateLimitOptions, now = Date
     }
 
     const remaining = Math.max(0, options.limit - count);
-    const retryAfterSeconds = Math.max(1, Math.ceil((options.windowMs - (now % options.windowMs)) / 1000));
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil((options.windowMs - (now % options.windowMs)) / 1000),
+    );
 
     return {
       allowed: count <= options.limit,
@@ -130,17 +133,45 @@ export async function checkRateLimit(key: string, options: RateLimitOptions): Pr
   return memoryRateLimit(key, options);
 }
 
-export function getClientIp(request: Request) {
-  const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) {
-    const firstIp = forwarded.split(",")[0]?.trim();
-    if (firstIp) return firstIp;
+function shouldTrustProxyHeaders(request: Request) {
+  const explicit = process.env.TRUST_PROXY_HEADERS;
+  if (explicit === "true") return true;
+  if (explicit === "false") return false;
+
+  return Boolean(request.headers.get("x-vercel-id"));
+}
+
+function fingerprintFromHeaders(request: Request) {
+  const userAgent = request.headers.get("user-agent") ?? "unknown-ua";
+  const language = request.headers.get("accept-language") ?? "unknown-lang";
+  const host = request.headers.get("host") ?? "unknown-host";
+
+  return `${userAgent}::${language}::${host}`;
+}
+
+function simpleHash(value: string) {
+  let hash = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = (hash << 5) - hash + value.charCodeAt(index);
+    hash |= 0;
   }
 
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp;
+  return Math.abs(hash).toString(36);
+}
 
-  return "unknown";
+export function getClientIp(request: Request) {
+  if (shouldTrustProxyHeaders(request)) {
+    const forwarded = request.headers.get("x-forwarded-for");
+    if (forwarded) {
+      const firstIp = forwarded.split(",")[0]?.trim();
+      if (firstIp) return firstIp;
+    }
+
+    const realIp = request.headers.get("x-real-ip")?.trim();
+    if (realIp) return realIp;
+  }
+
+  return `anon:${simpleHash(fingerprintFromHeaders(request))}`;
 }
 
 export function resetRateLimitStateForTests() {

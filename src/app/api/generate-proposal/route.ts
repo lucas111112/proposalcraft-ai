@@ -103,10 +103,40 @@ export async function POST(request: Request) {
       );
     }
 
+    let rawBody = "";
+
+    try {
+      rawBody = await request.text();
+    } catch {
+      return withRateHeaders(
+        NextResponse.json(
+          {
+            error: "Invalid JSON body",
+          },
+          { status: 400 },
+        ),
+        rate,
+      );
+    }
+
+    const actualBodyBytes = new TextEncoder().encode(rawBody).length;
+    if (actualBodyBytes > MAX_REQUEST_BYTES) {
+      return withRateHeaders(
+        NextResponse.json(
+          {
+            error: "Request body is too large",
+            maxBytes: MAX_REQUEST_BYTES,
+          },
+          { status: 413 },
+        ),
+        rate,
+      );
+    }
+
     let body: unknown;
 
     try {
-      body = await request.json();
+      body = JSON.parse(rawBody);
     } catch {
       return withRateHeaders(
         NextResponse.json(
