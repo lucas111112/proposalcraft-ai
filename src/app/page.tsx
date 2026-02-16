@@ -111,9 +111,11 @@ export default function Home() {
         proposal: generated,
       };
 
-      const nextHistory = [item, ...history].slice(0, 10);
-      setHistory(nextHistory);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(nextHistory));
+      setHistory((previous) => {
+        const nextHistory = [item, ...previous].slice(0, 10);
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(nextHistory));
+        return nextHistory;
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unknown error");
     } finally {

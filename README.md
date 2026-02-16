@@ -43,6 +43,7 @@ If `OPENAI_API_KEY` is missing, the app still works using a deterministic fallba
 ```bash
 npm run dev
 npm run lint
+npm run test
 npm run build
 npm run start
 ```
@@ -91,6 +92,16 @@ Response:
   "source": "openai"
 }
 ```
+
+## API safeguards
+
+`POST /api/generate-proposal` includes baseline production protections:
+
+- request body size guard (`413` if too large)
+- per-IP in-memory rate limiting (`429` with `Retry-After`)
+- strict max input lengths via Zod
+- fallback behavior when model output is invalid JSON/schema
+- generic `500` errors without leaking raw internal details
 
 ## Market Positioning
 

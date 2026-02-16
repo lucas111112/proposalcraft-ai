@@ -6,18 +6,132 @@ import { buildFallbackProposal } from "@/lib/fallbackProposal";
 import { proposalSchema } from "@/types/proposal";
 
 const inputSchema = z.object({
-  businessName: z.string().min(2),
-  businessType: z.string().min(2),
-  targetMarket: z.string().min(2),
-  leadMessage: z.string().min(15),
-  budgetContext: z.string().min(2),
-  desiredOutcome: z.string().min(8),
+  businessName: z.string().trim().min(2).max(120),
+  businessType: z.string().trim().min(2).max(120),
+  targetMarket: z.string().trim().min(2).max(200),
+  leadMessage: z.string().trim().min(15).max(5000),
+  budgetContext: z.string().trim().min(2).max(200),
+  desiredOutcome: z.string().trim().min(8).max(500),
   tone: z.enum(["consultative", "direct", "premium"]),
 });
 
+const MAX_REQUEST_BYTES = 20_000;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 20;
+const RATE_LIMIT_STORE_CAP = 5_000;
+
+type RateBucket = {
+  count: number;
+  resetAt: number;
+};
+
+const rateLimitStore = new Map<string, RateBucket>();
+
+function pruneRateLimitStore(now: number) {
+  if (rateLimitStore.size <= RATE_LIMIT_STORE_CAP) return;
+
+  for (const [key, bucket] of rateLimitStore.entries()) {
+    if (bucket.resetAt <= now) rateLimitStore.delete(key);
+  }
+
+  while (rateLimitStore.size > RATE_LIMIT_STORE_CAP) {
+    const oldestKey = rateLimitStore.keys().next().value;
+    if (!oldestKey) break;
+    rateLimitStore.delete(oldestKey);
+  }
+}
+
+function checkRateLimit(key: string, now = Date.now()) {
+  pruneRateLimitStore(now);
+
+  const existing = rateLimitStore.get(key);
+
+  if (!existing || existing.resetAt <= now) {
+    rateLimitStore.set(key, {
+      count: 1,
+      resetAt: now + RATE_LIMIT_WINDOW_MS,
+    });
+
+    return {
+      allowed: true,
+      retryAfterSeconds: 0,
+    };
+  }
+
+  if (existing.count >= RATE_LIMIT_MAX_REQUESTS) {
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
+    };
+  }
+
+  existing.count += 1;
+
+  return {
+    allowed: true,
+    retryAfterSeconds: 0,
+  };
+}
+
+function getClientIp(request: Request) {
+  const forwarded = request.headers.get("x-forwarded-for");
+  if (forwarded) {
+    const firstIp = forwarded.split(",")[0]?.trim();
+    if (firstIp) return firstIp;
+  }
+
+  const realIp = request.headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp;
+
+  return "unknown";
+}
+
 export async function POST(request: Request) {
   try {
-    const body = await request.json();
+    const contentLengthHeader = request.headers.get("content-length");
+    if (contentLengthHeader) {
+      const contentLength = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(contentLength) && contentLength > MAX_REQUEST_BYTES) {
+        return NextResponse.json(
+          {
+            error: "Request body is too large",
+            maxBytes: MAX_REQUEST_BYTES,
+          },
+          { status: 413 },
+        );
+      }
+    }
+
+    const ip = getClientIp(request);
+    const rateLimit = checkRateLimit(ip);
+
+    if (!rateLimit.allowed) {
+      return NextResponse.json(
+        {
+          error: "Too many requests. Please try again shortly.",
+        },
+        {
+          status: 429,
+          headers: {
+            "Retry-After": String(rateLimit.retryAfterSeconds),
+          },
+        },
+      );
+    }
+
+    let body: unknown;
+
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json(
+        {
+          error: "Invalid JSON body",
+        },
+        { status: 400 },
+      );
+    }
+
     const input = inputSchema.parse(body);
 
     const apiKey = process.env.OPENAI_API_KEY;
@@ -81,7 +195,19 @@ ${input.leadMessage}`;
       });
     }
 
-    const parsed = proposalSchema.safeParse(JSON.parse(content));
+    let parsedJson: unknown;
+
+    try {
+      parsedJson = JSON.parse(content);
+    } catch {
+      return NextResponse.json({
+        data: buildFallbackProposal(input),
+        source: "fallback",
+        note: "Model output was not valid JSON, so fallback mode was used.",
+      });
+    }
+
+    const parsed = proposalSchema.safeParse(parsedJson);
 
     if (!parsed.success) {
       return NextResponse.json({
@@ -107,12 +233,19 @@ ${input.leadMessage}`;
       );
     }
 
+    console.error("generate-proposal failed", error);
+
     return NextResponse.json(
       {
         error: "Failed to generate proposal",
-        details: error instanceof Error ? error.message : "Unknown error",
       },
       { status: 500 },
     );
   }
 }
+
+export const __testUtils = {
+  clearRateLimitStore() {
+    rateLimitStore.clear();
+  },
+};
