@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 
 import { buildFallbackProposal } from "@/lib/fallbackProposal";
+import { checkRateLimit, getClientIp, resetRateLimitStateForTests } from "@/lib/rateLimit";
 import { proposalSchema } from "@/types/proposal";
 
 const inputSchema = z.object({
@@ -13,77 +14,58 @@ const inputSchema = z.object({
   budgetContext: z.string().trim().min(2).max(200),
   desiredOutcome: z.string().trim().min(8).max(500),
   tone: z.enum(["consultative", "direct", "premium"]),
+  model: z
+    .string()
+    .trim()
+    .min(2)
+    .max(100)
+    .regex(/^[a-zA-Z0-9._:-]+$/)
+    .optional(),
 });
 
 const MAX_REQUEST_BYTES = 20_000;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 20;
-const RATE_LIMIT_STORE_CAP = 5_000;
 
-type RateBucket = {
-  count: number;
-  resetAt: number;
-};
+function parseAllowedModels() {
+  const configured = process.env.OPENAI_ALLOWED_MODELS;
+  if (!configured) return null;
 
-const rateLimitStore = new Map<string, RateBucket>();
+  const models = configured
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
 
-function pruneRateLimitStore(now: number) {
-  if (rateLimitStore.size <= RATE_LIMIT_STORE_CAP) return;
-
-  for (const [key, bucket] of rateLimitStore.entries()) {
-    if (bucket.resetAt <= now) rateLimitStore.delete(key);
-  }
-
-  while (rateLimitStore.size > RATE_LIMIT_STORE_CAP) {
-    const oldestKey = rateLimitStore.keys().next().value;
-    if (!oldestKey) break;
-    rateLimitStore.delete(oldestKey);
-  }
+  return models.length > 0 ? new Set(models) : null;
 }
 
-function checkRateLimit(key: string, now = Date.now()) {
-  pruneRateLimitStore(now);
+function resolveModel(requestedModel?: string) {
+  const defaultModel = process.env.OPENAI_MODEL ?? "gpt-4o-mini";
+  const model = requestedModel?.trim() || defaultModel;
+  const allowedModels = parseAllowedModels();
 
-  const existing = rateLimitStore.get(key);
+  if (!allowedModels) return { ok: true as const, model };
 
-  if (!existing || existing.resetAt <= now) {
-    rateLimitStore.set(key, {
-      count: 1,
-      resetAt: now + RATE_LIMIT_WINDOW_MS,
-    });
-
+  if (!allowedModels.has(model)) {
     return {
-      allowed: true,
-      retryAfterSeconds: 0,
+      ok: false as const,
+      error: "Requested model is not allowed",
+      allowedModels: [...allowedModels],
     };
   }
 
-  if (existing.count >= RATE_LIMIT_MAX_REQUESTS) {
-    return {
-      allowed: false,
-      retryAfterSeconds: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
-    };
-  }
-
-  existing.count += 1;
-
-  return {
-    allowed: true,
-    retryAfterSeconds: 0,
-  };
+  return { ok: true as const, model };
 }
 
-function getClientIp(request: Request) {
-  const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) {
-    const firstIp = forwarded.split(",")[0]?.trim();
-    if (firstIp) return firstIp;
+function withRateHeaders(response: NextResponse, rate: { limit: number; remaining: number; retryAfterSeconds: number }) {
+  response.headers.set("X-RateLimit-Limit", String(rate.limit));
+  response.headers.set("X-RateLimit-Remaining", String(rate.remaining));
+
+  if (rate.retryAfterSeconds > 0) {
+    response.headers.set("Retry-After", String(rate.retryAfterSeconds));
   }
 
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp;
-
-  return "unknown";
+  return response;
 }
 
 export async function POST(request: Request) {
@@ -103,19 +85,21 @@ export async function POST(request: Request) {
     }
 
     const ip = getClientIp(request);
-    const rateLimit = checkRateLimit(ip);
+    const rate = await checkRateLimit(ip, {
+      windowMs: RATE_LIMIT_WINDOW_MS,
+      limit: RATE_LIMIT_MAX_REQUESTS,
+      prefix: "proposalcraft:generate",
+    });
 
-    if (!rateLimit.allowed) {
-      return NextResponse.json(
-        {
-          error: "Too many requests. Please try again shortly.",
-        },
-        {
-          status: 429,
-          headers: {
-            "Retry-After": String(rateLimit.retryAfterSeconds),
+    if (!rate.allowed) {
+      return withRateHeaders(
+        NextResponse.json(
+          {
+            error: "Too many requests. Please try again shortly.",
           },
-        },
+          { status: 429 },
+        ),
+        rate,
       );
     }
 
@@ -124,25 +108,44 @@ export async function POST(request: Request) {
     try {
       body = await request.json();
     } catch {
-      return NextResponse.json(
-        {
-          error: "Invalid JSON body",
-        },
-        { status: 400 },
+      return withRateHeaders(
+        NextResponse.json(
+          {
+            error: "Invalid JSON body",
+          },
+          { status: 400 },
+        ),
+        rate,
       );
     }
 
     const input = inputSchema.parse(body);
+    const resolvedModel = resolveModel(input.model);
+
+    if (!resolvedModel.ok) {
+      return withRateHeaders(
+        NextResponse.json(
+          {
+            error: resolvedModel.error,
+            allowedModels: resolvedModel.allowedModels,
+          },
+          { status: 400 },
+        ),
+        rate,
+      );
+    }
 
     const apiKey = process.env.OPENAI_API_KEY;
-    const model = process.env.OPENAI_MODEL ?? "gpt-4o-mini";
 
     if (!apiKey) {
-      return NextResponse.json({
-        data: buildFallbackProposal(input),
-        source: "fallback",
-        note: "OPENAI_API_KEY is missing, so fallback mode was used.",
-      });
+      return withRateHeaders(
+        NextResponse.json({
+          data: buildFallbackProposal(input),
+          source: "fallback",
+          note: "OPENAI_API_KEY is missing, so fallback mode was used.",
+        }),
+        rate,
+      );
     }
 
     const client = new OpenAI({ apiKey });
@@ -176,7 +179,7 @@ Lead Message:
 ${input.leadMessage}`;
 
     const completion = await client.chat.completions.create({
-      model,
+      model: resolvedModel.model,
       temperature: 0.5,
       response_format: { type: "json_object" },
       messages: [
@@ -188,11 +191,14 @@ ${input.leadMessage}`;
     const content = completion.choices[0]?.message?.content;
 
     if (!content) {
-      return NextResponse.json({
-        data: buildFallbackProposal(input),
-        source: "fallback",
-        note: "Model returned empty output, so fallback mode was used.",
-      });
+      return withRateHeaders(
+        NextResponse.json({
+          data: buildFallbackProposal(input),
+          source: "fallback",
+          note: "Model returned empty output, so fallback mode was used.",
+        }),
+        rate,
+      );
     }
 
     let parsedJson: unknown;
@@ -200,28 +206,37 @@ ${input.leadMessage}`;
     try {
       parsedJson = JSON.parse(content);
     } catch {
-      return NextResponse.json({
-        data: buildFallbackProposal(input),
-        source: "fallback",
-        note: "Model output was not valid JSON, so fallback mode was used.",
-      });
+      return withRateHeaders(
+        NextResponse.json({
+          data: buildFallbackProposal(input),
+          source: "fallback",
+          note: "Model output was not valid JSON, so fallback mode was used.",
+        }),
+        rate,
+      );
     }
 
     const parsed = proposalSchema.safeParse(parsedJson);
 
     if (!parsed.success) {
-      return NextResponse.json({
-        data: buildFallbackProposal(input),
-        source: "fallback",
-        note: "Model JSON did not match schema, so fallback mode was used.",
-      });
+      return withRateHeaders(
+        NextResponse.json({
+          data: buildFallbackProposal(input),
+          source: "fallback",
+          note: "Model JSON did not match schema, so fallback mode was used.",
+        }),
+        rate,
+      );
     }
 
-    return NextResponse.json({
-      data: parsed.data,
-      source: "openai",
-      model,
-    });
+    return withRateHeaders(
+      NextResponse.json({
+        data: parsed.data,
+        source: "openai",
+        model: resolvedModel.model,
+      }),
+      rate,
+    );
   } catch (error) {
     if (error instanceof z.ZodError) {
       return NextResponse.json(
@@ -246,6 +261,6 @@ ${input.leadMessage}`;
 
 export const __testUtils = {
   clearRateLimitStore() {
-    rateLimitStore.clear();
+    resetRateLimitStateForTests();
   },
 };

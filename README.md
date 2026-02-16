@@ -14,11 +14,11 @@ Paste an inbound lead message and get:
 
 ### Home
 
-![ProposalCraft AI home](./screenshots/01-home.png)
+![ProposalCraft AI home](./screenshots/03-home-v2.png)
 
 ### Generated proposal
 
-![ProposalCraft AI generated proposal](./screenshots/02-generated-proposal.png)
+![ProposalCraft AI generated proposal](./screenshots/04-generated-proposal-v2.png)
 
 ## Stack
 
@@ -44,6 +44,11 @@ Create `.env.local`:
 ```bash
 OPENAI_API_KEY=your_openai_api_key
 OPENAI_MODEL=gpt-4o-mini
+OPENAI_ALLOWED_MODELS=gpt-4o-mini,gpt-4o,gpt-4.1-mini
+
+# Optional for distributed/scalable rate limit storage
+UPSTASH_REDIS_REST_URL=
+UPSTASH_REDIS_REST_TOKEN=
 ```
 
 If `OPENAI_API_KEY` is missing, the app still works using a deterministic fallback generator (useful for demo/testing).
@@ -103,15 +108,29 @@ Response:
 }
 ```
 
+### `GET /api/models`
+
+Returns available OpenAI text models for the UI model picker.
+
+- Uses OpenAI model listing when `OPENAI_API_KEY` exists
+- Falls back to configured/default model list if unavailable
+- Caches model list server-side for 10 minutes
+
 ## API safeguards
 
-`POST /api/generate-proposal` includes baseline production protections:
+`POST /api/generate-proposal` includes production protections:
 
 - request body size guard (`413` if too large)
-- per-IP in-memory rate limiting (`429` with `Retry-After`)
+- per-IP rate limiting (`429` with `Retry-After`)
 - strict max input lengths via Zod
+- optional `OPENAI_ALLOWED_MODELS` allowlist enforcement
 - fallback behavior when model output is invalid JSON/schema
 - generic `500` errors without leaking raw internal details
+
+Rate limiting storage:
+
+- default: in-memory (simple deployments)
+- optional: Upstash Redis for distributed/scalable deployments
 
 ## Market Positioning
 

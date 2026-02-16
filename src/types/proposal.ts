@@ -31,4 +31,5 @@ export type GenerateProposalInput = {
   budgetContext: string;
   desiredOutcome: string;
   tone: "consultative" | "direct" | "premium";
+  model?: string;
 };
